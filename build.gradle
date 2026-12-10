@@ -1,7 +1,8 @@
 plugins {
     // 26.1 uses the new non-remapping plugin. Minecraft is no longer obfuscated,
-    // so there is no Yarn remap step. Loom 1.17 is required.
-    id 'net.fabricmc.fabric-loom' version '1.17.21'
+    // so there is no Yarn remap step. 26.4 needs Loom 1.19+ (1.17 cannot parse its
+    // version metadata), which in turn needs Gradle 9.8+.
+    id 'net.fabricmc.fabric-loom' version '1.19.7'
     id 'java'
 }
 
@@ -45,7 +46,7 @@ dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
 
     // 26.1 is unobfuscated — NO mappings dependency is declared at all.
-    // Loom 1.17 handles this automatically; adding one causes a build error.
+    // Loom handles this automatically; adding one causes a build error.
 
     // The non-remapping fabric-loom plugin does NOT provide 'modImplementation'.
     // Per the 26.1 migration, use the standard 'implementation' configuration.
