@@ -7,7 +7,10 @@ import com.example.tradereorder.TradeKeys;
 import com.example.tradereorder.network.ServerboundCycleTradesPayload;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.ScrollableLayout;
+import net.minecraft.client.gui.layouts.LayoutElement;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.MerchantScreen;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -51,9 +54,14 @@ public abstract class MerchantScreenMixin
         super(menu, inv, title);
     }
 
-    @Shadow private MerchantScreen.TradeOfferButton[] tradeOfferButtons;
-    @Shadow private int scrollOff;
-    @Shadow private int shopItem;
+    // 26.4 replaced the fixed 7-button trade list (tradeOfferButtons/scrollOff/
+    // shopItem) with one TradeOfferButton per offer inside a ScrollableLayout,
+    // rebuilt by tradesChanged() from menu.getOffers().
+    @Shadow private ScrollableLayout tradeArea;
+
+    @Shadow private void tradesChanged() {
+        throw new AssertionError("shadow");
+    }
 
     @Unique private Mode tradeReorder$mode = Mode.TRADE;
     @Unique private int tradeReorder$selectedRow = -1;
@@ -63,6 +71,8 @@ public abstract class MerchantScreenMixin
     // reordering. Used to translate a clicked display index back to the index
     // the server expects in ServerboundSelectTradePacket.
     @Unique private final List<String> tradeReorder$original = new ArrayList<>();
+    @Unique private Button tradeReorder$toggleButton;
+    @Unique private Button tradeReorder$resetButton;
     @Unique private Button tradeReorder$upButton;
     @Unique private Button tradeReorder$downButton;
     @Unique private Button tradeReorder$cycleButton;
@@ -70,6 +80,13 @@ public abstract class MerchantScreenMixin
     // When the server re-rolls a villager's trades (Cycle), the offer content
     // changes and this no longer matches, so we recapture the original order.
     @Unique private String tradeReorder$initSignature = null;
+    // The trade buttons vanilla built in the last tradesChanged(), in row order,
+    // and the offers (by identity, in order) they were built from. Each 26.4
+    // button holds its own offer and row index, so whenever the displayed list
+    // changes (reorder, reset, View All, future trades arriving) the buttons
+    // must be rebuilt for the display to follow it.
+    @Unique private final List<AbstractWidget> tradeReorder$tradeButtons = new ArrayList<>();
+    @Unique private List<MerchantOffer> tradeReorder$builtOffers = null;
 
     @Unique
     private enum Mode {
@@ -88,8 +105,20 @@ public abstract class MerchantScreenMixin
         return ClientMerchantMenuDuck.of(this.menu).tradeReorder$getDisplayOffers();
     }
 
-    @Inject(method = "init", at = @At("TAIL"))
-    private void tradeReorder$addButtons(CallbackInfo ci) {
+    /**
+     * 26.4's MerchantScreen no longer declares init() (it inherits
+     * AbstractContainerScreen's), so it can't be injected into. This override is
+     * merged into MerchantScreen and runs our setup right after the inherited
+     * init(), the same point the old TAIL injection ran at.
+     */
+    @Override
+    protected void init() {
+        super.init();
+        tradeReorder$addButtons();
+    }
+
+    @Unique
+    private void tradeReorder$addButtons() {
         tradeReorder$key = TradeKeys.merchantKey(this.title.getString());
         tradeReorder$mode = Mode.TRADE;
         tradeReorder$selectedRow = -1;
@@ -107,10 +136,12 @@ public abstract class MerchantScreenMixin
             tradeReorder$refresh();
         }).bounds(this.leftPos + 5, this.topPos - 22, 116, 18).build();
         this.addRenderableWidget(toggle);
+        tradeReorder$toggleButton = toggle;
 
         Button reset = Button.builder(Component.literal("Reset"), b -> tradeReorder$reset())
                 .bounds(this.leftPos + 123, this.topPos - 22, 48, 18).build();
         this.addRenderableWidget(reset);
+        tradeReorder$resetButton = reset;
 
         int bx = this.leftPos - 46;
         int by = this.topPos + 18;
@@ -127,6 +158,73 @@ public abstract class MerchantScreenMixin
                 .bounds(bx, by, 42, 20).build();
         this.addRenderableWidget(tradeReorder$cycleButton);
         tradeReorder$refresh();
+    }
+
+    /**
+     * In 26.4 a window resize only calls repositionElements() (it no longer
+     * re-runs init()), so move our buttons along with the screen.
+     */
+    @Inject(method = "repositionElements", at = @At("TAIL"))
+    private void tradeReorder$repositionButtons(CallbackInfo ci) {
+        int bx = this.leftPos - 46;
+        int by = this.topPos + 18;
+        if (tradeReorder$toggleButton != null) {
+            tradeReorder$toggleButton.setPosition(this.leftPos + 5, this.topPos - 22);
+        }
+        if (tradeReorder$resetButton != null) {
+            tradeReorder$resetButton.setPosition(this.leftPos + 123, this.topPos - 22);
+        }
+        if (tradeReorder$upButton != null) {
+            tradeReorder$upButton.setPosition(bx, by);
+        }
+        if (tradeReorder$downButton != null) {
+            tradeReorder$downButton.setPosition(bx, by + 22);
+        }
+        if (tradeReorder$cycleButton != null) {
+            tradeReorder$cycleButton.setPosition(bx, by);
+        }
+    }
+
+    @Inject(method = "tradesChanged", at = @At("HEAD"))
+    private void tradeReorder$beforeTradesChanged(CallbackInfo ci) {
+        tradeReorder$tradeButtons.clear();
+    }
+
+    /** Record each trade button vanilla adds, in row order. */
+    @ModifyArg(
+            method = "tradesChanged",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/client/gui/layouts/LinearLayout;addChild(Lnet/minecraft/client/gui/layouts/LayoutElement;)Lnet/minecraft/client/gui/layouts/LayoutElement;"))
+    private LayoutElement tradeReorder$captureTradeButton(LayoutElement element) {
+        if (element instanceof AbstractWidget widget) {
+            tradeReorder$tradeButtons.add(widget);
+        }
+        return element;
+    }
+
+    @Inject(method = "tradesChanged", at = @At("TAIL"))
+    private void tradeReorder$afterTradesChanged(CallbackInfo ci) {
+        tradeReorder$builtOffers = new ArrayList<>(this.menu.getOffers());
+    }
+
+    /**
+     * Rebuild the trade buttons if the displayed offers no longer match the ones
+     * they were built from. Called at the start of a frame, before any widget is
+     * drawn and outside any input handling, so changing the widget list is safe.
+     */
+    @Unique
+    private void tradeReorder$syncTradeButtons() {
+        if (this.tradeArea == null || tradeReorder$builtOffers == null) {
+            return;   // vanilla hasn't built the list yet; it will when offers arrive
+        }
+        MerchantOffers shown = this.menu.getOffers();
+        boolean same = shown.size() == tradeReorder$builtOffers.size();
+        for (int i = 0; same && i < shown.size(); i++) {
+            same = shown.get(i) == tradeReorder$builtOffers.get(i);
+        }
+        if (!same) {
+            tradesChanged();
+        }
     }
 
     @Unique
@@ -226,32 +324,26 @@ public abstract class MerchantScreenMixin
         boolean on = tradeReorder$mode == Mode.REORDER;
         ClientMerchantMenuDuck.of(this.menu).tradeReorder$setShowAllTrades(
                 tradeReorder$mode == Mode.VIEW_ALL);
-        // Leaving View All shrinks the display list from current+future back to
-        // just the current offers. Vanilla only re-clamps scrollOff on scroll, so
-        // a value left over from the longer list would push every visible row past
-        // the end of the (shorter) list; syncTradeRowActivity then treats those
-        // rows as "no current offer" and greys out the real, unlocked trades.
-        // Clamp scrollOff back into range here, mirroring vanilla mouseScrolled.
-        int maxScroll = Math.max(0, tradeReorder$displayCount() - 7);
-        if (this.scrollOff > maxScroll) {
-            this.scrollOff = maxScroll;
-        }
+        // Leaving View All shrinks the display list. In 26.4 the trade buttons are
+        // rebuilt for the new list at the next frame (tradeReorder$syncTradeButtons)
+        // and vanilla clamps the scroll amount when it rebuilds, so no manual
+        // scroll clamp is needed any more.
         if (on && tradeReorder$selectedRow < 0 && tradeReorder$count() > 0) {
             tradeReorder$selectedRow = 0;
         }
         int size = tradeReorder$count();
         if (tradeReorder$upButton != null) {
-            tradeReorder$upButton.visible = on;
+            tradeReorder$upButton.setVisible(on);
             tradeReorder$upButton.active = on && tradeReorder$selectedRow > 0;
         }
         if (tradeReorder$downButton != null) {
-            tradeReorder$downButton.visible = on;
+            tradeReorder$downButton.setVisible(on);
             tradeReorder$downButton.active =
                     on && tradeReorder$selectedRow >= 0 && tradeReorder$selectedRow < size - 1;
         }
         if (tradeReorder$cycleButton != null) {
             boolean viewAll = tradeReorder$mode == Mode.VIEW_ALL;
-            tradeReorder$cycleButton.visible = viewAll;
+            tradeReorder$cycleButton.setVisible(viewAll);
             tradeReorder$cycleButton.active = viewAll && tradeReorder$canCycle();
         }
     }
@@ -355,22 +447,20 @@ public abstract class MerchantScreenMixin
     }
 
     /**
-     * The vanilla press handler sets {@code shopItem = button.getIndex() + scrollOff},
-     * a <em>display</em> index into our reordered client list, and postButtonClick()
-     * consumes it three ways: {@code setSelectionHint} and {@code tryMoveItems} (which
-     * read the client's reordered offer list to drive the result-slot preview and fill
-     * the payment slots), plus the outgoing {@code ServerboundSelectTradePacket}. The
-     * out-of-stock and progress-bar overlays also key off the {@code shopItem} field.
+     * A trade button's press calls {@code selectTrade(index)} with its row, a
+     * <em>display</em> index into our reordered client list. selectTrade uses it for
+     * {@code setSelectionHint} and {@code tryMoveItems} (which read the client's
+     * reordered offer list to drive the result-slot preview and fill the payment
+     * slots) and stores it as {@code selectedOfferIndex} for the out-of-stock overlay,
+     * then sends it in {@code ServerboundSelectTradePacket}.
      *
      * <p>Only the packet must carry the <em>server</em> index, because the server's
-     * offer list is never reordered. So we leave {@code shopItem} as the display index
-     * — keeping the local preview, payment-slot fill and overlays aligned with what the
-     * player actually sees — and translate just the packet argument to the clicked
-     * offer's original server index. (Rewriting the field instead, as a HEAD inject
-     * once did, made the result square preview the wrong trade.)</p>
+     * offer list is never reordered. So the local uses keep the display index and we
+     * translate just the packet argument to the clicked offer's original server
+     * index.</p>
      */
     @ModifyArg(
-            method = "postButtonClick",
+            method = "selectTrade",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/network/protocol/game/ServerboundSelectTradePacket;<init>(I)V"))
     private int tradeReorder$translatePacketIndex(int displayIndex) {
@@ -378,29 +468,44 @@ public abstract class MerchantScreenMixin
     }
 
     /**
+     * Editing a list must never perform a trade. 26.4 can also select a trade
+     * without a mouse click on a row (keyboard activation of a focused row, the
+     * repeat-trade key), so outside Trade mode block selection here too.
+     */
+    @Inject(method = "selectTrade", at = @At("HEAD"), cancellable = true)
+    private void tradeReorder$blockTradeWhileEditing(int index, CallbackInfo ci) {
+        if (tradeReorder$mode != Mode.TRADE) {
+            ci.cancel();
+        }
+    }
+
+    /**
      * While reorder mode is ON, a left-click on a trade row selects that row for
      * moving (instead of executing the trade). The clicked display row is found
-     * from the on-screen trade buttons; {@code scrollOff} maps the visible button
-     * index to the absolute row. We cancel vanilla handling so editing a list
+     * from the on-screen trade buttons (one per row, only those inside the
+     * scrolled viewport count). We cancel vanilla handling so editing a list
      * never accidentally performs a trade.
      */
     @Inject(method = "mouseClicked", at = @At("HEAD"), cancellable = true)
     private void tradeReorder$onClick(MouseButtonEvent event, boolean doubleClick,
                                       CallbackInfoReturnable<Boolean> cir) {
-        if (event.button() != InputConstants.MOUSE_BUTTON_LEFT || this.tradeOfferButtons == null
+        if (event.button() != InputConstants.MOUSE_BUTTON_LEFT || this.tradeArea == null
                 || tradeReorder$mode == Mode.TRADE) {
             return;
         }
         double mx = event.x();
         double my = event.y();
-        for (int i = 0; i < this.tradeOfferButtons.length; i++) {
-            MerchantScreen.TradeOfferButton btn = this.tradeOfferButtons[i];
-            if (btn == null || !btn.visible) {
+        if (my < this.tradeArea.getY() || my >= this.tradeArea.getY() + this.tradeArea.getHeight()) {
+            return;   // outside the scrolled trade list viewport
+        }
+        for (int i = 0; i < tradeReorder$tradeButtons.size(); i++) {
+            AbstractWidget btn = tradeReorder$tradeButtons.get(i);
+            if (btn == null || !btn.isVisible()) {
                 continue;
             }
             if (mx >= btn.getX() && mx < btn.getX() + btn.getWidth()
                     && my >= btn.getY() && my < btn.getY() + btn.getHeight()) {
-                int row = this.scrollOff + i;
+                int row = i;
                 if (tradeReorder$mode == Mode.REORDER && row >= 0 && row < tradeReorder$count()) {
                     tradeReorder$selectedRow = row;
                     tradeReorder$refresh();
@@ -417,24 +522,21 @@ public abstract class MerchantScreenMixin
     // frame). extractRenderState is declared on the parent AbstractContainerScreen,
     // which a MerchantScreen mixin cannot target directly.
     @Inject(method = "extractContents", at = @At("HEAD"))
-    private void tradeReorder$beforeExtract(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
-                                            float delta, CallbackInfo ci) {
+    private void tradeReorder$beforeExtract(GuiGraphicsExtractor graphics, CallbackInfo ci) {
         ClientMerchantMenuDuck.of(this.menu).tradeReorder$setShowAllTrades(
                 tradeReorder$mode == Mode.VIEW_ALL);
+        tradeReorder$syncTradeButtons();
     }
 
     @Inject(method = "extractContents", at = @At("TAIL"))
-    private void tradeReorder$onExtract(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
-                                        float delta, CallbackInfo ci) {
+    private void tradeReorder$onExtract(GuiGraphicsExtractor graphics, CallbackInfo ci) {
         tradeReorder$tryInit();
 
-        // NOTE: we intentionally do NOT rewrite TradeOfferButton.index here.
+        // NOTE: we intentionally do NOT rewrite the trade buttons' index here.
         // The backing MerchantOffers list is physically reordered (see
-        // tradeReorder$tryInit and tradeReorder$move), so display row i already
-        // maps to offer i and the button's natural captured index selects the
-        // correct offer. Rewriting the final 'index' field was both redundant
-        // and required a fragile 'mutable' class-tweak that fails at runtime
-        // with IllegalAccessError on Loader 0.18.
+        // tradeReorder$tryInit and tradeReorder$move) and the buttons are rebuilt
+        // from it (tradeReorder$syncTradeButtons), so display row i maps to offer
+        // i and each button's own index selects the correct offer.
 
         tradeReorder$syncTradeRowActivity();
 
@@ -451,17 +553,14 @@ public abstract class MerchantScreenMixin
 
     @Unique
     private void tradeReorder$syncTradeRowActivity() {
-        if (this.tradeOfferButtons == null) {
-            return;
-        }
         int currentSize = tradeReorder$count();
         int displaySize = tradeReorder$displayCount();
-        for (int i = 0; i < this.tradeOfferButtons.length; i++) {
-            MerchantScreen.TradeOfferButton btn = this.tradeOfferButtons[i];
+        for (int i = 0; i < tradeReorder$tradeButtons.size(); i++) {
+            AbstractWidget btn = tradeReorder$tradeButtons.get(i);
             if (btn == null) {
                 continue;
             }
-            int row = this.scrollOff + i;
+            int row = i;
             boolean currentOffer = row >= 0 && row < currentSize;
             boolean futureOffer = tradeReorder$mode == Mode.VIEW_ALL
                     && row >= currentSize && row < displaySize;

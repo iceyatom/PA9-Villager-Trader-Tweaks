@@ -37,7 +37,7 @@ public abstract class VillagerMixin extends AbstractVillager
 
     @Shadow public abstract int getVillagerXp();
 
-    // In 26.3, updating special prices also refreshes the open merchant menu
+    // In 26.3 and 26.4, updating special prices also refreshes the open merchant menu
     // and sends its offers to the trading player.
     @Shadow private void updateSpecialPrices(Player player) {
         throw new AssertionError("shadow");
